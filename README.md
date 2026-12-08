@@ -7,6 +7,7 @@
 - `nodes/`：节点清单、SSH 动作和 `nodes` 服务。
 - `model-manager/`：模型清单、`model-log` 监控、`model` 命令和 `alert` 告警管理。
 - `swe-runner/`：swe-runner 查询动作与旧命令兼容。
+- `codex/`：把钉钉请求交给远程或本地 Codex 后台执行，完成后异步返回结果。
 
 ## 部署
 
@@ -39,4 +40,5 @@ cd plugins
 PYTHONPATH=../src python3 -m unittest discover -s nodes/tests -v
 PYTHONPATH=../src python3 -m unittest discover -s model-manager/tests -v
 PYTHONPATH=../src python3 -m unittest discover -s swe-runner/tests -v
+PYTHONPATH=../src python3 -m unittest discover -s codex/tests -v
 ```
