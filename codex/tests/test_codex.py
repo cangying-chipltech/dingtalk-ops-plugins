@@ -144,11 +144,9 @@ class CodexPluginTests(unittest.TestCase):
         self.env.stop()
         self.temp.cleanup()
 
-    def _enqueue(self, prompt: str, *, force_new: bool = False, thread: str | None = None):
+    def _enqueue(self, prompt: str, *, force_new: bool = False):
         if force_new:
             command = f"codex new {prompt}"
-        elif thread:
-            command = f"codex thread {thread} {prompt}"
         else:
             command = f"codex {prompt}"
         with mock.patch.object(self.plugin, "spawn_worker", return_value=123):
@@ -253,16 +251,27 @@ class CodexPluginTests(unittest.TestCase):
         self.assertEqual(self.config.get_thread_id(settings, "test-key"), "thread-123")
         payloads = WebhookHandler.snapshot()
         self.assertEqual(len(payloads), 1)
-        title = payloads[0]["markdown"]["title"]
-        text = payloads[0]["markdown"]["text"]
-        self.assertIn("Codex 任务完成", title)
+        self.assertEqual(payloads[0]["msgtype"], "text")
+        text = payloads[0]["text"]["content"]
+        self.assertIn("Codex 任务完成", text)
         self.assertIn("result from codex", text)
+        self.assertNotIn("```", text)
         self.assertTrue((self.root / "last-result.md").is_file())
+
+    def test_markdown_notification_mode_remains_available(self):
+        with mock.patch.dict(os.environ, {"CODEX_NOTIFY_MSGTYPE": "markdown"}):
+            settings, job = self._enqueue("markdown mode")
+            self._run(settings, job)
+        payloads = WebhookHandler.snapshot()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["msgtype"], "markdown")
+        self.assertIn("Codex 任务完成", payloads[0]["markdown"]["title"])
+        self.assertNotIn("```", payloads[0]["markdown"]["text"])
 
     def test_resume_uses_saved_thread(self):
         settings = self.config.load_settings()
         self.config.set_thread_id(settings, "test-key", "thread-old")
-        settings, job = self._enqueue("continue")
+        settings, job = self._enqueue("继续分析")
         finished = self._run(settings, job)
         args = self._args()
         self.assertEqual(len(args), 1)
@@ -271,13 +280,15 @@ class CodexPluginTests(unittest.TestCase):
         self.assertEqual(finished["thread_id"], "thread-123")
         self.assertEqual(self.config.get_thread_id(settings, "test-key"), "thread-123")
 
-    def test_thread_command_uses_specific_thread(self):
-        settings, job = self._enqueue("use this one", thread="thread-specified")
-        self.assertEqual(job["requested_thread"], "thread-specified")
+    def test_continue_uses_task_thread(self):
+        settings, first = self._enqueue("检查日志", force_new=True)
+        self._run(settings, first)
+        settings, job = self._enqueue(f"continue {first['id']} 继续分析")
+        self.assertEqual(job["requested_thread"], "thread-123")
         finished = self._run(settings, job)
         args = self._args()
-        self.assertIn("resume", args[0])
-        self.assertIn("thread-specified", args[0])
+        self.assertIn("resume", args[1])
+        self.assertIn("thread-123", args[1])
         self.assertEqual(finished["status"], "done")
 
     def test_new_thread_skips_resume(self):
@@ -293,7 +304,7 @@ class CodexPluginTests(unittest.TestCase):
         settings = self.config.load_settings()
         self.config.set_thread_id(settings, "test-key", "missing-thread")
         with mock.patch.dict(os.environ, {"FAKE_CODEX_MODE": "resume-missing"}):
-            settings, job = self._enqueue("continue")
+            settings, job = self._enqueue("继续分析")
             finished = self._run(settings, job)
         args = self._args()
         self.assertEqual(len(args), 2)
@@ -311,29 +322,30 @@ class CodexPluginTests(unittest.TestCase):
         self.assertIn("boom", finished["error"])
         payloads = WebhookHandler.snapshot()
         self.assertEqual(len(payloads), 1)
-        self.assertIn("Codex 任务失败", payloads[0]["markdown"]["title"])
-        self.assertIn("boom", payloads[0]["markdown"]["text"])
+        self.assertEqual(payloads[0]["msgtype"], "text")
+        content = payloads[0]["text"]["content"]
+        self.assertIn("Codex 任务失败", content)
+        self.assertIn("boom", content)
 
     def test_status_and_result_commands(self):
         settings, job = self._enqueue("inspect logs")
         self._run(settings, job)
-        status = self.plugin.COMMAND_PROVIDER.handle("codex status", ActionContext())
+        status = self.plugin.COMMAND_PROVIDER.handle("codex ls", ActionContext())
         self.assertIn(job["id"], status)
         result = self.plugin.COMMAND_PROVIDER.handle(
             f"codex result {job['id']}", ActionContext()
         )
         self.assertIn("result from codex", result)
-        queue = self.plugin.COMMAND_PROVIDER.handle("codex queue", ActionContext())
+        self.assertNotIn("```", result)
+        queue = self.plugin.COMMAND_PROVIDER.handle("codex ps", ActionContext())
         self.assertIn("暂无任务", queue)
 
-    def test_threads_use_and_reset(self):
-        settings = self.config.load_settings()
-        use = self.plugin.COMMAND_PROVIDER.handle(
-            "codex use thread-manual", ActionContext()
-        )
-        self.assertIn("thread-manual", use)
-        threads = self.plugin.COMMAND_PROVIDER.handle("codex threads", ActionContext())
-        self.assertIn("thread-manual", threads)
+    def test_sessions_and_reset(self):
+        settings, job = self._enqueue("检查日志")
+        self._run(settings, job)
+        sessions = self.plugin.COMMAND_PROVIDER.handle("codex sessions", ActionContext())
+        self.assertIn("默认", sessions)
+        self.assertNotIn("thread-123", sessions)
         reset = self.plugin.COMMAND_PROVIDER.handle("codex reset", ActionContext())
         self.assertIn("已清除", reset)
         self.assertIsNone(self.config.get_thread_id(settings, "test-key"))

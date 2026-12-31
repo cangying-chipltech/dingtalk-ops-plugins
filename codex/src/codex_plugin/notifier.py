@@ -22,12 +22,64 @@ def notify_job(settings: CodexSettings, job: dict[str, Any]) -> str | None:
         return None
     if not settings.webhook_url:
         return "DINGTALK_WEBHOOK_URL or CODEX_WEBHOOK_URL is not configured"
-    title, text = format_job_markdown(settings, job)
     try:
-        _send_markdown(settings, title, text)
+        if settings.notify_msgtype == "markdown":
+            title, text = format_job_markdown(settings, job)
+            _send_markdown(settings, title, text)
+        else:
+            _send_text(settings, format_job_text(settings, job))
     except NotifyError as exc:
         return str(exc)
     return None
+
+
+def _session(job):
+    if job.get('force_new'):
+        return '独立任务'
+    return '@' + job['session'] if job.get('session') else '默认会话'
+
+
+def notify_progress(settings, job, seconds):
+    if not settings.notify or not settings.webhook_url:
+        return
+    text = (f"Codex {job['id']} · {_session(job)} · 已运行 {_duration_text(seconds * 1000)}"
+            f"\n{job['progress']}\n查看进度：codex logs {job['id']}")
+    if settings.notify_msgtype == 'markdown':
+        _send_markdown(settings, 'Codex 任务进度', text)
+    else:
+        _send_text(settings, text)
+
+
+def format_job_text(settings: CodexSettings, job: dict[str, Any]) -> str:
+    status = str(job.get("status") or "unknown")
+    ok = status == "done"
+    icon = "✅" if ok else "❌"
+    label = "完成" if ok else "失败"
+    job_id = str(job.get("id") or "-")
+    if status == 'canceled':
+        label = '已取消'
+    duration = _duration_text(int(job.get("duration_ms") or 0))
+    prompt = _inline(str(job.get("prompt") or ""), 300)
+    body = str(job.get("final_message") or "").strip()
+    error = str(job.get("error") or "").strip()
+    if not body and error:
+        body = error
+    if not body:
+        body = "(no output)"
+    body = _truncate(body, settings.max_output_chars)
+    lines = [
+        f"{icon} Codex 任务{label} | {job_id} · {_session(job)}",
+        f"耗时：{duration}",
+        f"请求：{prompt or '-'}",
+        "",
+        "结果：",
+        body.replace("```", "'''"),
+        "",
+        f"查询结果：codex result {job_id}",
+    ]
+    if error and body != error:
+        lines.extend(["", "错误：", _truncate(error, 3000)])
+    return "\n".join(lines)
 
 
 def format_job_markdown(
@@ -39,7 +91,8 @@ def format_job_markdown(
     icon = "✅" if ok else "❌"
     label = "完成" if ok else "失败"
     job_id = str(job.get("id") or "-")
-    thread_id = str(job.get("thread_id") or "-")
+    if status == 'canceled':
+        label = '已取消'
     duration = _duration_text(int(job.get("duration_ms") or 0))
     prompt = _inline(str(job.get("prompt") or ""), 300)
     body = str(job.get("final_message") or "").strip()
@@ -54,15 +107,13 @@ def format_job_markdown(
         "",
         f"- 任务：`{job_id}`",
         f"- 状态：**{status}**",
-        f"- 会话：`{thread_id}`",
+        f"- 会话：{_session(job)}",
         f"- 耗时：**{duration}**",
         f"- 请求：{prompt or '-'}",
         "",
         "#### 结果",
         "",
-        "```text",
         body.replace("```", "'''"),
-        "```",
         "",
         f"查询结果：`codex result {job_id}`",
     ]
@@ -71,16 +122,28 @@ def format_job_markdown(
     return f"{icon} Codex 任务{label}：{job_id}", "\n".join(lines)
 
 
+def _send_text(settings: CodexSettings, text: str) -> None:
+    keyword = settings.webhook_keyword
+    content = _apply_keyword_text(keyword, _truncate_utf8(text, 18998 - len(keyword.encode())))
+    _post_payload(settings, {"msgtype": "text", "text": {"content": content}})
+
+
 def _send_markdown(settings: CodexSettings, title: str, text: str) -> None:
     rendered_title, rendered_text = _apply_keyword(
         settings.webhook_keyword,
         title,
         text,
     )
-    payload = {
-        "msgtype": "markdown",
-        "markdown": {"title": rendered_title, "text": rendered_text},
-    }
+    _post_payload(
+        settings,
+        {
+            "msgtype": "markdown",
+            "markdown": {"title": rendered_title, "text": rendered_text},
+        },
+    )
+
+
+def _post_payload(settings: CodexSettings, payload: dict[str, Any]) -> None:
     url = _signed_url(settings.webhook_url, settings.webhook_secret)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
@@ -121,6 +184,14 @@ def _apply_keyword(keyword: str, title: str, text: str) -> tuple[str, str]:
     return f"{title} [{keyword}]", f"{text}\n\n{keyword}"
 
 
+def _apply_keyword_text(keyword: str, text: str) -> str:
+    if not keyword:
+        return text
+    if keyword.lower() in text.lower():
+        return text
+    return f"{text}\n\n{keyword}"
+
+
 def _signed_url(url: str, secret: str, timestamp_ms: int | None = None) -> str:
     if not secret:
         return url
@@ -159,3 +230,12 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 20)] + "\n... [truncated]"
+
+
+def _truncate_utf8(text: str, limit_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit_bytes:
+        return text
+    suffix = "\n... [truncated]"
+    budget = max(0, limit_bytes - len(suffix.encode("utf-8")))
+    return encoded[:budget].decode("utf-8", errors="ignore") + suffix

@@ -7,13 +7,18 @@ import shlex
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 from .config import CodexSettings
 
+
+LEASE_LABEL = "codex-bridge.lease"
+LEASE_TOKEN = re.compile(r"[0-9a-fA-F]{16,128}")
 
 MISSING_THREAD_MARKERS = (
     "session not found",
@@ -35,6 +40,7 @@ class CodexRunResult:
     timed_out: bool
     duration_ms: int
     error: str | None = None
+    cleanup_failed: bool = False
 
     @property
     def ok(self) -> bool:
@@ -63,6 +69,7 @@ def build_remote_shell(
     settings: CodexSettings,
     thread_id: str | None,
     container_name: str,
+    lease: str | None = None,
 ) -> str:
     compose_args = [
         "docker",
@@ -71,6 +78,8 @@ def build_remote_shell(
         "--rm",
         "--name",
         container_name,
+        "--label",
+        f"{LEASE_LABEL}={lease or uuid.uuid4().hex}",
         "-T",
         "--no-deps",
         settings.remote_compose_service,
@@ -129,10 +138,21 @@ def run_codex(
     thread_id: str | None,
     *,
     run_id: str | None = None,
+    cancel: threading.Event | None = None,
+    progress: Callable[[str], None] | None = None,
+    lease_fd: int | None = None,
 ) -> CodexRunResult:
+    """Pass a fresh UUID hex run_id per attempt to allow crash recovery."""
+    if cancel is not None and cancel.is_set():
+        return CodexRunResult(-1, thread_id, "", "", False, 0, error="Codex 已取消")
     if settings.remote_enabled:
-        return _run_remote(settings, prompt, thread_id, run_id=run_id)
-    return _run_local(settings, prompt, thread_id)
+        if not run_id or not LEASE_TOKEN.fullmatch(run_id):
+            run_id = uuid.uuid4().hex
+        settings.ssh_known_hosts.parent.mkdir(parents=True, exist_ok=True)
+        shell = build_remote_shell(settings, thread_id, remote_container_name(run_id), run_id)
+        command, extra_env = build_ssh_command(settings, shell)
+        return _execute(settings, prompt, thread_id, command, extra_env, cancel, progress, lease=run_id)
+    return _run_local(settings, prompt, thread_id, cancel, progress, lease_fd)
 
 
 def _codex_args(
@@ -186,6 +206,9 @@ def _run_local(
     settings: CodexSettings,
     prompt: str,
     thread_id: str | None,
+    cancel: threading.Event | None,
+    progress: Callable[[str], None] | None,
+    lease_fd: int | None,
 ) -> CodexRunResult:
     settings.log_dir.mkdir(parents=True, exist_ok=True)
     output_handle = tempfile.NamedTemporaryFile(
@@ -197,107 +220,43 @@ def _run_local(
     output_path = Path(output_handle.name)
     output_handle.close()
     command = build_command(settings, thread_id, output_path)
-    env = os.environ.copy()
+    env = {}
     binary_dir = str(Path(settings.codex_bin).expanduser().parent)
     if binary_dir and binary_dir not in ("", "."):
-        env["PATH"] = binary_dir + os.pathsep + env.get("PATH", "")
+        env["PATH"] = binary_dir + os.pathsep + os.environ.get("PATH", "")
 
-    started = time.monotonic()
-    timed_out = False
-    stdout = ""
-    stderr = ""
     try:
-        try:
-            process = subprocess.Popen(
-                command,
-                cwd=str(settings.workdir),
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                start_new_session=True,
-            )
-        except OSError as exc:
-            elapsed = int((time.monotonic() - started) * 1000)
-            return CodexRunResult(
-                exit_code=127,
-                thread_id=None,
-                final_message="",
-                stderr=str(exc),
-                timed_out=False,
-                duration_ms=elapsed,
-                error=f"无法启动 Codex：{exc}",
-            )
-
-        try:
-            stdout, stderr = process.communicate(
-                input=prompt,
-                timeout=settings.timeout_seconds,
-            )
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_group(process.pid)
-            try:
-                stdout, stderr = process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                try:
-                    stdout, stderr = process.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    stdout, stderr = "", ""
-        exit_code = process.returncode if process.returncode is not None else -1
+        return _execute(
+            settings, prompt, thread_id, command, env, cancel, progress,
+            output_path=output_path, lease_fd=lease_fd,
+        )
     finally:
-        last_message = _read_and_remove(output_path)
-
-    elapsed = int((time.monotonic() - started) * 1000)
-    thread, stream_message, stream_errors = _parse_json_lines(stdout)
-    final_message = last_message.strip() or stream_message.strip()
-    error = _result_error(
-        timed_out=timed_out,
-        exit_code=exit_code,
-        final_message=final_message,
-        stderr=stderr,
-        stream_errors=stream_errors,
-        timeout_seconds=settings.timeout_seconds,
-    )
-    return CodexRunResult(
-        exit_code=exit_code,
-        thread_id=thread or thread_id,
-        final_message=final_message,
-        stderr=stderr[-4000:],
-        timed_out=timed_out,
-        duration_ms=elapsed,
-        error=error,
-    )
+        try:
+            output_path.unlink()
+        except OSError:
+            pass
 
 
-def _run_remote(
+def _execute(
     settings: CodexSettings,
     prompt: str,
     thread_id: str | None,
+    command: list[str],
+    extra_env: dict[str, str],
+    cancel: threading.Event | None,
+    progress: Callable[[str], None] | None,
     *,
-    run_id: str | None,
+    lease: str | None = None,
+    output_path: Path | None = None,
+    lease_fd: int | None = None,
 ) -> CodexRunResult:
-    if not settings.ssh_host:
-        raise ValueError("remote execution requires CODEX_SSH_HOST")
-    settings.ssh_known_hosts.parent.mkdir(parents=True, exist_ok=True)
-    container_name = remote_container_name(run_id)
-    remote_command = build_remote_shell(settings, thread_id, container_name)
-    command, extra_env = build_ssh_command(settings, remote_command)
-    env = os.environ.copy()
-    env.update(extra_env)
-
     started = time.monotonic()
-    timed_out = False
-    stdout = ""
-    stderr = ""
     try:
         process = subprocess.Popen(
             command,
-            env=env,
+            cwd=None if lease else str(settings.workdir),
+            pass_fds=() if lease_fd is None else (lease_fd,),
+            env={**os.environ, **extra_env},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -315,32 +274,74 @@ def _run_remote(
             stderr=str(exc),
             timed_out=False,
             duration_ms=elapsed,
-            error=f"无法启动 SSH：{exc}",
+            error=f"无法启动 {'SSH' if lease else 'Codex'}：{exc}",
         )
 
-    try:
-        stdout, stderr = process.communicate(
-            input=prompt,
-            timeout=settings.timeout_seconds,
-        )
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_process_group(process.pid)
+    stderr = ""
+    parsed = (None, "", [])
+
+    def send_prompt():
         try:
-            stdout, stderr = process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
+            with process.stdin as pipe:
+                pipe.write(prompt)
+        except BrokenPipeError:
+            pass
+
+    def read_stdout():
+        nonlocal parsed
+        with process.stdout as pipe:
+            parsed = _parse_events(pipe, progress)
+
+    def read_stderr():
+        nonlocal stderr
+        with process.stderr as pipe:
+            while chunk := pipe.read(8192):
+                stderr = (stderr + chunk)[-4000:]
+
+    # A large prompt can block on stdin even before SSH connects.
+    workers = [threading.Thread(target=fn, daemon=True) for fn in (read_stdout, read_stderr, send_prompt)]
+    for worker in workers:
+        worker.start()
+    timed_out = cancelled = False
+    while True:
+        cancelled = cancel is not None and cancel.is_set()
+        timeout = settings.timeout_seconds
+        timed_out = not cancelled and timeout is not None and time.monotonic() - started >= timeout
+        if cancelled or timed_out:
+            _kill_process_group(process.pid)
             try:
-                stdout, stderr = process.communicate(timeout=5)
+                process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                stdout, stderr = "", ""
-        _cleanup_remote_container(settings, container_name)
+                process.kill()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            for worker in workers:
+                worker.join(timeout=1)
+            break
+        active = next((w for w in workers if w.is_alive()), None)
+        if active is not None:
+            active.join(timeout=0.05)
+        elif process.poll() is not None:
+            break
+        else:
+            time.sleep(0.05)
     exit_code = process.returncode if process.returncode is not None else -1
+    cleanup_failed = False
+    if lease and (cancelled or timed_out or exit_code != 0):
+        cleanup_failed = not cleanup_remote(settings, lease)
 
     elapsed = int((time.monotonic() - started) * 1000)
-    thread, stream_message, stream_errors = _parse_json_lines(stdout)
-    final_message = stream_message.strip()
-    error = _result_error(
+    thread, stream_message, stream_errors = parsed
+    final_message = ""
+    if output_path:
+        try:
+            final_message = output_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+    final_message = final_message or stream_message.strip()
+    error = "Codex 已取消" if cancelled else _result_error(
         timed_out=timed_out,
         exit_code=exit_code,
         final_message=final_message,
@@ -356,29 +357,42 @@ def _run_remote(
         timed_out=timed_out,
         duration_ms=elapsed,
         error=error,
+        cleanup_failed=cleanup_failed,
     )
 
 
-def _cleanup_remote_container(settings: CodexSettings, container_name: str) -> None:
+def cleanup_remote(settings: CodexSettings, run_id: str) -> bool:
+    """Confirm absence or remove only the container belonging to this lease."""
+    if not settings.remote_enabled or not isinstance(run_id, str) or not LEASE_TOKEN.fullmatch(run_id):
+        return False
+    name = remote_container_name(run_id)
+    # A failed inspect is not evidence of absence. Pin removal to the full ID
+    # so a replacement with the same name cannot be deleted after inspection.
+    template = '{{index .Config.Labels "' + LEASE_LABEL + '"}}'
+    shell = f"""
+id=$(docker ps -aq --no-trunc --filter 'name=^/{name}$') || exit 1
+if [ -n "$id" ]; then
+    label=$(docker inspect --type container --format '{template}' "$id") || exit 1
+    [ "$label" = '{run_id}' ] || exit 1
+    docker rm -f "$id" >/dev/null || exit 1
+fi
+printf '%s\\n' codex-clean
+"""
     try:
-        command, extra_env = build_ssh_command(
-            settings,
-            f"docker rm -f {shlex.quote(container_name)} >/dev/null 2>&1 || true",
-        )
-        env = os.environ.copy()
-        env.update(extra_env)
-        subprocess.run(
+        command, extra_env = build_ssh_command(settings, shell)
+        result = subprocess.run(
             command,
-            env=env,
-            input="",
-            stdout=subprocess.DEVNULL,
+            env={**os.environ, **extra_env},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=15,
             start_new_session=True,
             check=False,
         )
-    except Exception:
-        pass
+        return result.returncode == 0 and result.stdout.strip() == b"codex-clean"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def _result_error(
@@ -402,30 +416,65 @@ def _result_error(
 
 
 def _parse_json_lines(stdout: str) -> tuple[str | None, str, list[str]]:
+    return _parse_events(stdout.splitlines(), None)
+
+
+_EVENTS = {
+    "thread.started": "会话已启动",
+    "turn.started": "开始处理",
+    "turn.completed": "处理完成",
+    "turn.failed": "处理失败",
+    "error": "执行出错",
+}
+_ITEMS = {
+    "command_execution": "执行命令",
+    "file_change": "修改文件",
+    "mcp_tool_call": "调用工具",
+    "web_search": "搜索网页",
+    "reasoning": "分析任务",
+    "agent_message": "生成回复",
+}
+
+
+def _parse_events(
+    lines: Iterable[str], progress: Callable[[str], None] | None,
+) -> tuple[str | None, str, list[str]]:
     thread_id: str | None = None
     final_message = ""
     errors: list[str] = []
-    for line in stdout.splitlines():
+    for line in lines:
         line = line.strip()
         if not line.startswith("{"):
             continue
         try:
             payload = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
         event_type = payload.get("type")
+        item = payload.get("item")
+        if not isinstance(item, dict):
+            item = {}
+        item_type = item.get("type")
+        summary = _EVENTS.get(event_type) if isinstance(event_type, str) else None
+        if event_type in ("item.started", "item.completed") and isinstance(item_type, str):
+            action = _ITEMS.get(item_type)
+            if action:
+                summary = action + ("中" if event_type == "item.started" else "结束")
+        if summary and progress is not None:
+            try:
+                progress(summary)
+            except Exception:
+                pass  # A notification failure must not stop draining stdout.
         if event_type == "thread.started":
             candidate = payload.get("thread_id")
             if isinstance(candidate, str) and candidate.strip():
                 thread_id = candidate.strip()
-        if event_type == "turn.failed":
+        if event_type in ("turn.failed", "error"):
             message = payload.get("error") or payload.get("message")
+            if isinstance(message, dict):
+                message = message.get("message")
             if isinstance(message, str) and message.strip():
                 errors.append(message.strip())
-        item = payload.get("item")
-        if not isinstance(item, dict):
-            continue
-        item_type = item.get("type")
         if item_type == "agent_message":
             text = item.get("text")
             if isinstance(text, str) and text.strip():
@@ -435,18 +484,6 @@ def _parse_json_lines(stdout: str) -> tuple[str | None, str, list[str]]:
             if isinstance(message, str) and message.strip():
                 errors.append(message.strip())
     return thread_id, final_message, errors
-
-
-def _read_and_remove(path: Path) -> str:
-    try:
-        content = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        content = ""
-    try:
-        path.unlink()
-    except OSError:
-        pass
-    return content
 
 
 def _kill_process_group(pid: int) -> None:

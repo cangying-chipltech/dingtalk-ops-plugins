@@ -10,33 +10,43 @@
 
 ```text
 codex <请求>                       续聊当前线程并提交请求
-codex new <请求>                   新建 Codex 线程并提交请求
-codex thread <线程ID> <请求>       临时使用指定线程执行
+codex new <请求>                   独立执行，不覆盖默认会话
+codex @部署 <请求>                 按名称创建或续聊，不同会话可并行
+codex @部署 --lock api <请求>      与其他声明同一资源锁的任务互斥
+codex ps / codex ls / codex limit  查看任务看板、历史、并发及队列限制
+codex logs T001                    查看最近 50 条进度摘要，不包含原始命令输出
+codex cancel T001                  取消排队或运行中的任务，已产生的更改不会回滚
+codex retry T001                   重新提交终态任务，产生新任务号
+codex continue T001 <请求>         在已有任务线程上继续
 codex run <请求>                   强制把保留字当作请求内容
-codex status [任务ID]              查看最近任务或单个任务
-codex queue                        查看排队和执行中的任务
-codex result [任务ID]              查看最近完成或指定任务的结果
-codex threads                      查看钉钉会话与 Codex 线程的绑定
-codex use <线程ID>                 手动绑定当前会话到指定线程
-codex reset                        清除当前会话的线程绑定
+codex result [任务ID]              查看指定任务详情或最近完成的结果
+codex sessions                     查看已保存的会话名称
+codex reset                        重置默认会话，不影响命名会话
 codex help                         显示帮助
 ```
 
-`status`、`queue`、`result`、`thread`、`new` 等是保留子命令。需要让 Codex 处理以这些
-词开头的请求时，使用 `codex run status ...`。
+管理命令和已移除的旧命令不会作为请求执行。需要原样提交时，使用 `codex run status ...`。
 
 ## 工作方式
 
-1. 命令进程把请求写入 `DATA_DIR/codex-bridge/jobs/<任务ID>.json`。
+1. 命令进程把请求写入 `CODEX_JOB_DIR/queue.sqlite3`，生成 `T001` 等短 ID。
 2. 命令进程启动一个脱离当前会话的 worker 后立即返回。
-3. worker 串行执行队列。远程模式通过 SSH 在远端 docker compose 项目里运行
+3. worker 通过 SQLite 事务领取可运行的任务，多进程共享并发限制。同一会话、线程或显式声明的同一资源锁按提交顺序执行，互不冲突的任务可以并行。远程模式通过 SSH 在远端 docker compose 项目里运行
    `docker compose run --rm ... codex exec` 或 `codex exec resume`。
-4. 完成后把结果写回任务文件，并发送 `DINGTALK_WEBHOOK_URL` 对应的钉钉机器人。
+4. 完成后先持久化结果，再通过 `DINGTALK_WEBHOOK_URL` 通知。
 5. 插件注册 `codex-jobs` 监控项，周期性唤醒 worker；容器重启后排队任务会自动继续。
 
 同一钉钉会话尽量复用同一个 Codex 线程。会话键优先读取
 `CODEX_CONVERSATION_KEY`，否则依次尝试 `DWS_SESSION_ID`、`DWS_CONVERSATION_ID`、
 `DWS_OPEN_CONVERSATION_ID` 等 DWS 环境变量，最后回退到 `default`。
+
+升级前先停止提交、排空旧队列，备份数据目录，再一起更新 bridge 与 monitor。
+首次访问自动导入旧 JSON 任务及默认会话，旧 ID 可继续查询。JSON 原件保留，不再更新；
+不要让新旧版本同时运行。两个服务需共享同一个支持文件锁的本地数据卷及相同并发配置。
+中断任务通过心跳和执行锁核对；SSH 模式仅清理匹配本次执行标签的容器。
+未确认清理时保留槽位，确认后标记失败或已取消，不自动重复执行有副作用的请求。
+`--lock` 仅协调显式使用同名锁的任务，不隔离共享工作区；操作同一服务或仓库时请统一锁名。
+未提供稳定会话键时，所有请求共享默认会话，不能依靠会话名作为访问控制。
 
 ## 远程 SSH 模式
 
@@ -58,7 +68,7 @@ CODEX_REMOTE_WORKDIR=/workspace
 ```bash
 ssh test@172.31.8.205 \
   "cd /home/test/codex && \
-   docker compose run --rm --name codex-bridge-<任务ID> -T --no-deps \
+   docker compose run --rm --name codex-bridge-<执行标识> -T --no-deps \
    codex exec ... -"
 ```
 
@@ -113,12 +123,16 @@ CODEX_WORKDIR=/app/data/codex-bridge/workspace
 | `CODEX_MAX_OUTPUT_CHARS` | `12000` | Webhook 和查询结果保留的最大字符数 |
 | `CODEX_MAX_PROMPT_CHARS` | `200000` | 单条请求最大字符数 |
 | `CODEX_NOTIFY` | `true` | 是否异步发送 Webhook |
-| `CODEX_STATE_FILE` | `DATA_DIR/codex-bridge/state.json` | 会话线程映射 |
+| `CODEX_NOTIFY_MSGTYPE` | `text` | `text` 使用聊天文本气泡；`markdown` 使用机器人卡片 |
+| `CODEX_STATE_FILE` | `DATA_DIR/codex-bridge/state.json` | 旧会话映射，仅首次导入 |
 | `CODEX_JOB_DIR` | `DATA_DIR/codex-bridge/jobs` | 任务队列 |
 | `CODEX_LOG_DIR` | `DATA_DIR/codex-bridge/logs` | worker 日志和本地临时输出 |
 | `CODEX_LAST_RESULT_FILE` | `DATA_DIR/codex-bridge/last-result.md` | 最近一次结果 |
 | `CODEX_RECLAIM_SECONDS` | `120` | worker 异常退出后重新接管任务的等待时间 |
-| `CODEX_JOB_RETENTION_DAYS` | `14` | 已完成任务记录保留天数 |
+| `CODEX_JOB_RETENTION_DAYS` | `30` | 已完成任务记录保留天数 |
+| `CODEX_MAX_CONCURRENCY` | `4` | 全局并发任务数上限 |
+| `CODEX_MAX_QUEUE_SIZE` | `50` | 全局待执行任务数上限 |
+| `CODEX_PROGRESS_INTERVAL_SECONDS` | `300` | 进度通知间隔，0 关闭 |
 | `CODEX_WORKER_INTERVAL_SECONDS` | `30` | `codex-jobs` 监控唤醒 worker 的间隔 |
 | `CODEX_CONVERSATION_KEY` | 自动 | 固定当前钉钉会话的会话键 |
 | `CODEX_WEBHOOK_URL` | `DINGTALK_WEBHOOK_URL` | 结果通知地址 |
@@ -130,9 +144,10 @@ CODEX_WORKDIR=/app/data/codex-bridge/workspace
 
 ## 结果通知
 
-任务完成后发送 Markdown，包含任务 ID、状态、线程、耗时、请求摘要和结果。Webhook 未配置
-或发送失败时，任务结果仍然保存在 `DATA_DIR`，可用 `codex result <任务ID>` 查询；
-失败原因会显示在结果里。
+任务完成后默认发送钉钉 `text` 消息，包含任务 ID、状态、线程、耗时、请求摘要和结果，
+避免机器人 Markdown 卡片过窄和表格被裁切。需要卡片样式时可设置
+`CODEX_NOTIFY_MSGTYPE=markdown`。Webhook 未配置或发送失败时，任务结果仍然保存在
+`DATA_DIR`，可用 `codex result <任务ID>` 查询；失败原因会显示在结果里。
 
 ## 安全提示
 

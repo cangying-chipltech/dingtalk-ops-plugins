@@ -40,6 +40,10 @@ class CodexSettings:
     max_output_chars: int
     max_prompt_chars: int
     notify: bool
+    notify_msgtype: str
+    max_concurrency: int
+    max_queue_size: int
+    progress_interval: int
     state_file: Path
     job_dir: Path
     log_dir: Path
@@ -146,6 +150,9 @@ def load_settings() -> CodexSettings:
         raise CodexConfigError(f"CODEX_EXTRA_ARGS cannot be parsed: {exc}") from exc
 
     timeout_seconds = _env_float("CODEX_TIMEOUT_SECONDS", 1800.0)
+    notify_msgtype = (os.getenv("CODEX_NOTIFY_MSGTYPE") or "text").strip().lower()
+    if notify_msgtype not in {"text", "markdown"}:
+        raise CodexConfigError("CODEX_NOTIFY_MSGTYPE must be one of: text, markdown")
     workdir_raw = os.getenv("CODEX_WORKDIR", "").strip()
     workdir = Path(workdir_raw).expanduser() if workdir_raw else base_dir / "workspace"
 
@@ -186,6 +193,10 @@ def load_settings() -> CodexSettings:
         max_output_chars=_env_int("CODEX_MAX_OUTPUT_CHARS", 12000, minimum=256),
         max_prompt_chars=_env_int("CODEX_MAX_PROMPT_CHARS", 200000, minimum=1),
         notify=_env_bool("CODEX_NOTIFY", True),
+        notify_msgtype=notify_msgtype,
+        max_concurrency=_env_int("CODEX_MAX_CONCURRENCY", 4, minimum=1),
+        max_queue_size=_env_int("CODEX_MAX_QUEUE_SIZE", 50, minimum=1),
+        progress_interval=_env_int("CODEX_PROGRESS_INTERVAL_SECONDS", 300),
         state_file=Path(
             os.getenv("CODEX_STATE_FILE", str(base_dir / "state.json"))
         ).expanduser(),
@@ -195,7 +206,7 @@ def load_settings() -> CodexSettings:
             os.getenv("CODEX_LAST_RESULT_FILE", str(base_dir / "last-result.md"))
         ).expanduser(),
         reclaim_seconds=_env_float("CODEX_RECLAIM_SECONDS", 120.0, minimum=30.0),
-        job_retention_days=_env_float("CODEX_JOB_RETENTION_DAYS", 14.0, minimum=1.0),
+        job_retention_days=_env_float("CODEX_JOB_RETENTION_DAYS", 30.0, minimum=1.0),
         worker_interval_seconds=_env_float(
             "CODEX_WORKER_INTERVAL_SECONDS", 30.0, minimum=5.0
         ),
@@ -281,33 +292,18 @@ def load_thread_state(path: Path) -> dict[str, Any]:
 
 
 def get_thread_id(settings: CodexSettings, conversation_key: str) -> str | None:
-    state = load_thread_state(settings.state_file)
-    entry = state["conversations"].get(conversation_key)
-    if not isinstance(entry, dict):
-        return None
-    thread_id = entry.get("thread_id")
-    return thread_id if isinstance(thread_id, str) and thread_id.strip() else None
+    from .jobs import sessions
+
+    return sessions(settings, conversation_key).get("")
 
 
 def clear_thread_id(settings: CodexSettings, conversation_key: str) -> bool:
-    state = load_thread_state(settings.state_file)
-    if conversation_key not in state["conversations"]:
-        return False
-    del state["conversations"][conversation_key]
-    write_json_atomic(settings.state_file, state)
-    return True
+    from .jobs import bind_default
+
+    return bind_default(settings, conversation_key, None)
 
 
 def set_thread_id(settings: CodexSettings, conversation_key: str, thread_id: str) -> None:
-    state = load_thread_state(settings.state_file)
-    state["conversations"][conversation_key] = {
-        "thread_id": thread_id,
-        "updated_at": _now_iso(),
-    }
-    write_json_atomic(settings.state_file, state)
+    from .jobs import bind_default
 
-
-def _now_iso() -> str:
-    from datetime import datetime, timezone
-
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    bind_default(settings, conversation_key, thread_id)
